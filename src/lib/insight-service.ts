@@ -1,6 +1,7 @@
 import { prisma } from '@/lib/prisma'
 import { getModel, DEFAULT_FREE_MODEL } from '@/lib/models'
 import { generateText } from 'ai'
+import { errorSummary } from '@/lib/safe-log'
 
 /**
  * Insight Synthesis Service
@@ -97,7 +98,7 @@ Example annotations: "self-compassion practice | recognizing triggers | breaking
                 .filter(a => a.length > 0 && a.length < 50)
         }
     } catch (error) {
-        console.error('Error generating insight synthesis:', error)
+        console.error('Error generating insight synthesis:', errorSummary(error))
         // Fallback synthesis
         synthesis = `You completed the "${exerciseTitle}" exercise using the ${exerciseFramework} framework. Your reflection shows meaningful engagement with the process.`
         annotations = ['exercise completion', 'self-reflection']

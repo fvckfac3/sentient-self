@@ -37,6 +37,10 @@ const envSchema = z.object({
     ANTHROPIC_API_KEY: optional,
     GOOGLE_GENERATIVE_AI_API_KEY: optional,
 
+    // Crisis risk check (optional; see src/lib/crisis-classifier.ts)
+    CRISIS_CLASSIFIER_MODEL: optional,
+    CRISIS_CLASSIFIER_TIMEOUT_MS: z.string().regex(/^\d+$/).optional(),
+
     // Rate limiting (optional; in-memory fallback otherwise)
     UPSTASH_REDIS_REST_URL: z.string().url().optional(),
     UPSTASH_REDIS_REST_TOKEN: optional,
@@ -73,6 +77,13 @@ export function validateEnv(): void {
     const premiumKeys = [env.ANTHROPIC_API_KEY, env.OPENAI_API_KEY, env.GOOGLE_GENERATIVE_AI_API_KEY]
     if (!premiumKeys.some(Boolean)) {
         console.warn('⚠️ No premium AI provider key is set; premium models will fail.')
+    }
+
+    // The model-based crisis check needs a provider key. Without one every
+    // reply falls back to the safe mode (988 line, more check-ins).
+    const classifierKeys = [env.ANTHROPIC_API_KEY, env.OPENAI_API_KEY, env.GOOGLE_GENERATIVE_AI_API_KEY, env.DEEPSEEK_API_KEY]
+    if (!env.CRISIS_CLASSIFIER_MODEL && !classifierKeys.some(Boolean)) {
+        console.error('❌ No AI provider key is set, so the model-based crisis check cannot run.')
     }
 
     const stripeKeys = [env.STRIPE_SECRET_KEY, env.STRIPE_WEBHOOK_SECRET, env.STRIPE_PREMIUM_PRICE_ID]

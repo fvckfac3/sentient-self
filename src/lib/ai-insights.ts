@@ -4,6 +4,7 @@
 
 import { generateText } from 'ai'
 import { getModel, DEFAULT_FREE_MODEL } from '@/lib/models'
+import { errorSummary } from '@/lib/safe-log'
 
 export interface JournalEntryData {
   content: string
@@ -42,7 +43,7 @@ Keep it warm, brief, and supportive. Focus on their strengths and resilience.`
 
     return text
   } catch (error) {
-    console.error('Error generating journal insights:', error)
+    console.error('Error generating journal insights:', errorSummary(error))
     throw new Error('Failed to generate insights. Please try again.')
   }
 }
