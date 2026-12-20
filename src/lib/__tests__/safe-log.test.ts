@@ -8,15 +8,20 @@ describe('errorSummary', () => {
             requestBodyValues: { messages: [{ role: 'user', content: 'I want to die' }] },
         })
         const summary = errorSummary(error)
-        expect(summary).toEqual({ name: 'AI_APICallError', code: undefined, statusCode: 400, message: 'Bad request' })
+        expect(summary).toEqual({ name: 'AI_APICallError', code: undefined, statusCode: 400 })
         expect(JSON.stringify(summary)).not.toContain('die')
     })
 
-    it('leaves out Prisma messages, which can echo query values', () => {
-        const error = Object.assign(new Error('Invalid value "I want to die"'), {
+    it('leaves out error messages, which can echo user text', () => {
+        const prismaError = Object.assign(new Error('Invalid value "I want to die"'), {
             name: 'PrismaClientValidationError',
         })
-        expect(errorSummary(error).message).toBeUndefined()
+        const providerError = Object.assign(new Error('Content rejected: "I want to die"'), {
+            name: 'AI_APICallError',
+            statusCode: 400,
+        })
+        expect(JSON.stringify(errorSummary(prismaError))).not.toContain('die')
+        expect(JSON.stringify(errorSummary(providerError))).not.toContain('die')
     })
 
     it('handles non-Error values', () => {
