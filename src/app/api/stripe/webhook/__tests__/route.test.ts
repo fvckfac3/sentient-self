@@ -10,7 +10,16 @@ jest.mock('@/lib/stripe', () => ({
     webhooks: { constructEvent: jest.fn() },
     subscriptions: { retrieve: jest.fn() },
   },
+  // Same rule as src/lib/stripe.ts: the tier comes from the subscription's price
+  tierForSubscription: (subscription: { items: { data: Array<{ price: { id: string } }> } }) => {
+    const ids = subscription.items.data.map((item) => item.price.id)
+    if (ids.includes('price_institution_456')) return 'INSTITUTION'
+    if (ids.includes('price_premium_123')) return 'PREMIUM'
+    return 'FREE'
+  },
 }))
+
+const institutionItems = { data: [{ price: { id: 'price_institution_456' } }] }
 
 import { headers } from 'next/headers'
 import { stripe } from '@/lib/stripe'
@@ -51,7 +60,7 @@ it('returns 400 when signature verification fails', async () => {
   expect(res.status).toBe(400)
 })
 
-it('grants the institution tier on checkout completion for an institution plan', async () => {
+it('grants the institution tier on checkout completion when the subscription has the institution price', async () => {
   mockedConstructEvent.mockReturnValue({
     type: 'checkout.session.completed',
     data: {
@@ -62,7 +71,7 @@ it('grants the institution tier on checkout completion for an institution plan',
       },
     },
   })
-  mockedRetrieveSubscription.mockResolvedValue({ id: 'sub_1' })
+  mockedRetrieveSubscription.mockResolvedValue({ id: 'sub_1', items: institutionItems })
   mockedPrisma.user.update.mockResolvedValue({})
 
   const res = await POST(makeRequest('{}'))
@@ -78,10 +87,9 @@ it('grants the institution tier on checkout completion for an institution plan',
   })
 })
 
-it('preserves the institution tier on subscription.updated instead of defaulting to premium', async () => {
-  // Regression test: subscription-level metadata must carry `plan` (set at checkout
-  // time via subscription_data.metadata) so renewal/status-change events don't
-  // silently downgrade an institution subscriber to PREMIUM.
+it('keeps the institution tier on subscription.updated instead of defaulting to premium', async () => {
+  // Regression test: renewal and status-change events must not downgrade an
+  // institution subscriber to PREMIUM. The tier comes from the subscription's price.
   mockedConstructEvent.mockReturnValue({
     type: 'customer.subscription.updated',
     data: {
@@ -89,6 +97,7 @@ it('preserves the institution tier on subscription.updated instead of defaulting
         id: 'sub_1',
         customer: 'cus_1',
         status: 'active',
+        items: institutionItems,
         metadata: { userId: 'user-1', plan: 'institution' },
       },
     },

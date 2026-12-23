@@ -9,16 +9,14 @@ const createJestConfig = nextJest({
 const customJestConfig = {
     setupFilesAfterEnv: ['<rootDir>/jest.setup.js'],
     testEnvironment: 'jest-environment-jsdom',
+    // Playwright E2E specs live in tests/ and run via `npm run test:e2e`
+    testPathIgnorePatterns: ['<rootDir>/node_modules/', '<rootDir>/tests/'],
     moduleNameMapper: {
         '^@/(.*)$': '<rootDir>/src/$1',
     },
     testMatch: [
         '**/__tests__/**/*.test.[jt]s?(x)',
         '**/?(*.)+(spec|test).[jt]s?(x)',
-    ],
-    testPathIgnorePatterns: [
-        '/node_modules/',
-        '/tests/',
     ],
     collectCoverageFrom: [
         'src/**/*.{js,jsx,ts,tsx}',

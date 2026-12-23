@@ -14,6 +14,7 @@ export const prisma = {
   },
   user: {
     findUnique: jest.fn(),
+    findFirst: jest.fn(),
     update: jest.fn(),
   },
 }

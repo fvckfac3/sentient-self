@@ -1,3 +1,7 @@
+/**
+ * @jest-environment node
+ */
+import type { Session } from 'next-auth'
 jest.mock('@/lib/prisma')
 jest.mock('bcryptjs', () => ({
   compare: jest.fn(),
@@ -8,7 +12,7 @@ import { prisma } from '@/lib/prisma'
 import { authOptions } from '../auth'
 
 const mockedPrisma = prisma as unknown as {
-  user: { findUnique: jest.Mock }
+  user: { findUnique: jest.Mock; findFirst: jest.Mock }
 }
 const mockedCompare = bcrypt.compare as jest.Mock
 
@@ -26,11 +30,11 @@ describe('credentials authorize', () => {
     expect(await authorize(undefined)).toBeNull()
     expect(await authorize({ email: 'a@b.com' })).toBeNull()
     expect(await authorize({ password: 'x' })).toBeNull()
-    expect(mockedPrisma.user.findUnique).not.toHaveBeenCalled()
+    expect(mockedPrisma.user.findFirst).not.toHaveBeenCalled()
   })
 
   it('returns null when no user matches the email', async () => {
-    mockedPrisma.user.findUnique.mockResolvedValue(null)
+    mockedPrisma.user.findFirst.mockResolvedValue(null)
 
     const result = await authorize({ email: 'nobody@example.com', password: 'secret' })
 
@@ -38,7 +42,7 @@ describe('credentials authorize', () => {
   })
 
   it('returns null for an OAuth-only user with no password hash', async () => {
-    mockedPrisma.user.findUnique.mockResolvedValue({ id: 'u1', email: 'a@b.com', passwordHash: null })
+    mockedPrisma.user.findFirst.mockResolvedValue({ id: 'u1', email: 'a@b.com', passwordHash: null })
 
     const result = await authorize({ email: 'a@b.com', password: 'secret' })
 
@@ -47,7 +51,7 @@ describe('credentials authorize', () => {
   })
 
   it('returns null when the password does not match', async () => {
-    mockedPrisma.user.findUnique.mockResolvedValue({ id: 'u1', email: 'a@b.com', passwordHash: 'hash' })
+    mockedPrisma.user.findFirst.mockResolvedValue({ id: 'u1', email: 'a@b.com', passwordHash: 'hash' })
     mockedCompare.mockResolvedValue(false)
 
     const result = await authorize({ email: 'a@b.com', password: 'wrong' })
@@ -56,7 +60,7 @@ describe('credentials authorize', () => {
   })
 
   it('returns the user on valid credentials', async () => {
-    mockedPrisma.user.findUnique.mockResolvedValue({
+    mockedPrisma.user.findFirst.mockResolvedValue({
       id: 'u1',
       email: 'a@b.com',
       name: 'A',
@@ -100,10 +104,10 @@ describe('session callback', () => {
       preferredModel: 'deepseek-reasoner',
     })
 
-    const session = await authOptions.callbacks!.session!({
+    const session = (await authOptions.callbacks!.session!({
       session: { user: {} },
       token: { id: 'u1' },
-    } as any)
+    } as any)) as Session
 
     expect(session.user.id).toBe('u1')
     expect(session.user.subscriptionTier).toBe('PREMIUM')
@@ -114,10 +118,10 @@ describe('session callback', () => {
   it('sets the id but does not crash when the user no longer exists', async () => {
     mockedPrisma.user.findUnique.mockResolvedValue(null)
 
-    const session = await authOptions.callbacks!.session!({
+    const session = (await authOptions.callbacks!.session!({
       session: { user: {} },
       token: { id: 'deleted-user' },
-    } as any)
+    } as any)) as Session
 
     expect(session.user.id).toBe('deleted-user')
     expect(session.user.subscriptionTier).toBeUndefined()

@@ -2,8 +2,9 @@
  * AI-powered journal insights using Vercel AI SDK
  */
 
-import { openai } from '@ai-sdk/openai'
 import { generateText } from 'ai'
+import { getModel, DEFAULT_FREE_MODEL } from '@/lib/models'
+import { errorSummary } from '@/lib/safe-log'
 
 export interface JournalEntryData {
   content: string
@@ -15,7 +16,7 @@ export interface JournalEntryData {
 
 /**
  * Generate AI insights for a journal entry
- * Uses GPT-4o-mini for cost-effective, high-quality analysis
+ * Uses the default model for cost-effective, high-quality analysis
  */
 export async function generateJournalInsights(entry: JournalEntryData): Promise<string> {
   const prompt = `You are a supportive AI coach analyzing a daily journal entry. Provide brief, encouraging insights (2-3 sentences).
@@ -36,14 +37,13 @@ Keep it warm, brief, and supportive. Focus on their strengths and resilience.`
 
   try {
     const { text } = await generateText({
-      model: openai('gpt-4o-mini'),
+      model: getModel(DEFAULT_FREE_MODEL),
       prompt,
-      temperature: 0.7,
     })
 
     return text
   } catch (error) {
-    console.error('Error generating journal insights:', error)
+    console.error('Error generating journal insights:', errorSummary(error))
     throw new Error('Failed to generate insights. Please try again.')
   }
 }

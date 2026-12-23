@@ -1,8 +1,8 @@
 import { ConversationState, Exercise, UserWithProfile } from '@/types'
 import { prisma } from '@/lib/prisma'
 import { SYSTEM_PROMPT_V3 } from '@/lib/system-prompt'
-import { getModel, getDefaultModelForTier, type ModelId } from '@/lib/models'
-import { generateText } from 'ai'
+import { getModel, resolveModelId, type ModelId } from '@/lib/models'
+import { generateText, stepCountIs, tool } from 'ai'
 import { z } from 'zod'
 import { searchExercises } from './exercise-search'
 import { hasConcreteChallenge as hasConcreteChallengeImpl, isEmotionallyRegulated as isEmotionallyRegulatedImpl, identifyChallengeType as identifyChallengeTypeImpl } from './ai/exercise-gate'
@@ -26,7 +26,9 @@ import {
   detectReflection,
   detectExerciseAcceptance
 } from './exercise-facilitator'
-import { detectCrisis, getCrisisResponse } from './crisis-detector'
+import { getCrisisResponse, SAFETY_FOOTER } from './crisis-detector'
+import { assessCrisisRisk, crisisLogFields } from './crisis-assessment'
+import { errorSummary } from './safe-log'
 
 export interface AIControllerConfig {
   user: UserWithProfile
@@ -37,7 +39,8 @@ export interface AIControllerConfig {
     exercise: any
     framework: any
   }
-  modelId?: ModelId
+  /** Untrusted model ID from the client; validated against the user's tier */
+  modelId?: string
 }
 
 export interface AIResponse {
@@ -68,32 +71,40 @@ export class AIController {
     this.recentMessages = config.recentMessages
     this.exerciseContext = config.exerciseContext
     
-    // Use provided modelId or fall back to user's preferred model or tier default
-    this.modelId = config.modelId || 
-                   (this.user.preferredModel as ModelId) || 
-                   getDefaultModelForTier(this.user.subscriptionTier as any)
+    // Use requested model, then the user's preferred model, then the tier
+    // default - skipping any the user's subscription doesn't include
+    this.modelId = resolveModelId(
+      [config.modelId, this.user.preferredModel],
+      this.user.subscriptionTier
+    )
   }
 
   async generateResponse(userMessage: string): Promise<AIResponse> {
+    // The user's earlier messages, for the model-based risk check
+    const earlierUserMessages = this.recentMessages
+      .filter((m) => m.role === 'user')
+      .map((m) => m.content)
+
     // Add user message to context
     this.recentMessages.push({ role: 'user', content: userMessage })
 
     // Step 0: CRISIS DETECTION (HIGHEST PRIORITY)
-    const crisisCheck = detectCrisis(userMessage)
-    
+    // Patterns first, then a model risk check that can only raise severity.
+    // Fails safe when the model check can't run (see crisis-assessment.ts).
+    const crisisCheck = await assessCrisisRisk(userMessage, {
+      recentUserMessages: earlierUserMessages,
+    })
+
     if (crisisCheck.isCrisis) {
-      console.log('🚨 CRISIS DETECTED:', {
-        severity: crisisCheck.severity,
-        triggerCount: crisisCheck.triggers.length,
-        action: crisisCheck.recommendedAction
-      })
-      
+      // Never log crisisCheck.triggers or the message: they are the user's words
+      console.log('🚨 CRISIS DETECTED:', crisisLogFields(crisisCheck))
+
       // Update conversation state to CRISIS_MODE
       await prisma.conversation.update({
         where: { id: this.conversationId },
         data: { state: 'CRISIS_MODE' }
       })
-      
+
       // Return crisis response immediately - bypass all other processing
       return {
         content: getCrisisResponse(crisisCheck.severity),
@@ -101,24 +112,42 @@ export class AIController {
         crisisDetected: true,
         crisisSeverity: crisisCheck.severity,
         metadata: {
-          crisisIndicators: crisisCheck.triggers,
-          stateTransitionReason: 'Crisis language detected - immediate safety response'
+          stateTransitionReason: 'Crisis risk detected - immediate safety response'
         }
       }
     }
-    
-    // Log safety check for medium/low severity
-    if (crisisCheck.severity === 'medium' || crisisCheck.severity === 'low') {
-      console.log('⚠️ Safety check triggered:', {
-        severity: crisisCheck.severity,
-        triggerCount: crisisCheck.triggers.length,
-        action: crisisCheck.recommendedAction
-      })
-      
-      // For medium/low, include safety awareness in AI response but don't block conversation
-      // This will be handled naturally by the AI with appropriate empathy
+
+    if (crisisCheck.severity !== 'none' || crisisCheck.degraded) {
+      console.log('⚠️ Safety check:', crisisLogFields(crisisCheck))
     }
 
+    // Passive ideation gets a fixed safety check-in (asks directly about
+    // self-harm, gives 988) instead of relying on the model to raise it.
+    // The conversation stays open; low severity is left to the model.
+    if (crisisCheck.severity === 'medium') {
+      return {
+        content: getCrisisResponse('medium'),
+        newState: this.currentState,
+        crisisDetected: false,
+        crisisSeverity: 'medium',
+        metadata: {
+          stateTransitionReason: 'Possible passive ideation - safety check-in'
+        }
+      }
+    }
+
+    const response = await this.generateNonCrisisResponse(userMessage)
+
+    // The model risk check couldn't run, so make sure this reply still
+    // carries a route to help
+    if (crisisCheck.degraded) {
+      response.content = `${response.content}${SAFETY_FOOTER}`
+    }
+
+    return { ...response, crisisSeverity: crisisCheck.severity }
+  }
+
+  private async generateNonCrisisResponse(userMessage: string): Promise<AIResponse> {
     // Step 1: Reset decline flag if enough time has passed
     await maybeResetDeclineFlag(this.conversationId)
 
@@ -157,7 +186,7 @@ export class AIController {
           // Generate response with exercise context
           return await this.generateExerciseResponse(userMessage, exerciseContext)
         } catch (error) {
-          console.error('Failed to start exercise:', error)
+          console.error('Failed to start exercise:', errorSummary(error))
           // Fall through to normal response generation
         }
       }
@@ -208,7 +237,7 @@ export class AIController {
     }
 
     // Step 11: Validate state transition
-    if (!validTransitions.includes(response.newState)) {
+    if (response.newState !== this.currentState && !validTransitions.includes(response.newState)) {
       console.warn(`Invalid state transition from ${this.currentState} to ${response.newState}`)
       response.newState = this.currentState // Stay in current state
     }
@@ -342,9 +371,6 @@ export class AIController {
       context += '\n\n' + exercisePromptOverride
     }
 
-    // Get user's AI model preference based on subscription
-    const model = this.getAIModel()
-
     // Generate response based on current state
     const statePrompt = this.getStateSpecificPrompt()
 
@@ -439,35 +465,6 @@ Begin by meeting the user where they are with this issue. Use the framework phas
     return context
   }
 
-  private getAIModel(): string {
-    const limits = this.getSubscriptionLimits()
-    return limits.aiModels[0] // Use first available model
-  }
-
-  private getSubscriptionLimits() {
-    switch (this.user.subscriptionTier) {
-      case 'FREE':
-        return {
-          exercisesPerMonth: 5,
-          aiModels: ['deepseek-r1'],
-          hasJournalAnalysis: false
-        }
-      case 'PREMIUM':
-      case 'INSTITUTION':
-        return {
-          exercisesPerMonth: -1,
-          aiModels: ['deepseek-r1', 'gpt-5.2', 'claude-4.5-opus', 'gemini-3-pro', 'grok-4.1'],
-          hasJournalAnalysis: true
-        }
-      default:
-        return {
-          exercisesPerMonth: 5,
-          aiModels: ['deepseek-r1'],
-          hasJournalAnalysis: false
-        }
-    }
-  }
-
   private getStateSpecificPrompt(): string {
     switch (this.currentState) {
       case 'INIT':
@@ -541,23 +538,17 @@ Respond naturally as a compassionate therapeutic guide.`
       }))
 
       // Define the exercise search tool
-      const exerciseSearchTool = {
+      const exerciseSearchTool = tool({
         description: 'Search the therapeutic exercise database to find relevant exercises for the user. Only use this when the user has articulated a concrete challenge and you have validated all 5 gate conditions.',
-        parameters: z.object({
+        inputSchema: z.object({
           keywords: z.array(z.string()).describe('Keywords related to the user\'s challenge (e.g., ["shame", "relapse", "identity"])'),
           topic: z.string().optional().describe('Specific topic filter (e.g., "Addiction Recovery", "Trauma Processing")'),
           framework: z.string().optional().describe('Specific framework filter (e.g., "Trauma Alchemy", "CBT")'),
           limit: z.number().default(3).describe('Number of exercises to return (default 3, max 5)')
         }),
-        // Vercel AI SDK compatibility
-        get inputSchema() { return this.parameters },
-        execute: async ({ keywords, topic, framework, limit }: {
-          keywords: string[]
-          topic?: string
-          framework?: string
-          limit?: number
-        }) => {
-          console.log('🔧 AI attempting to call searchExercises tool:', { keywords, topic, framework, limit })
+        execute: async ({ keywords, topic, framework, limit }) => {
+          // Keywords and topic come from the user's words, so log counts only
+          console.log('🔧 AI attempting to call searchExercises tool:', { keywordCount: keywords.length, hasTopic: Boolean(topic), framework, limit })
           
           // GATE VALIDATION: Check if all conditions are met before allowing search
           const gateStatus = await validateGate(this.conversationId)
@@ -598,7 +589,7 @@ Respond naturally as a compassionate therapeutic guide.`
             count: exercises.length
           }
         }
-      }
+      })
 
       // Generate response using Vercel AI SDK with dynamic model and tools
       const result = await generateText({
@@ -611,22 +602,26 @@ Respond naturally as a compassionate therapeutic guide.`
         tools: {
           searchExercises: exerciseSearchTool
         },
-        temperature: 0.8
+        // Let the model read the tool result and reply in the same turn;
+        // with the default single step, a tool call returns empty text
+        stopWhen: stepCountIs(3)
       })
 
       const text = result.text
 
+      // Tool calls from every step (result.toolCalls only covers the last step)
+      const toolCalls = result.steps.flatMap(step => step.toolCalls)
+
       // Log tool usage for debugging
-      if (result.toolCalls && result.toolCalls.length > 0) {
-        console.log('🤖 AI used tools:', result.toolCalls.map(tc => tc.toolName))
-        console.log('📊 Tool results:', result.toolResults)
+      if (toolCalls.length > 0) {
+        console.log('🤖 AI used tools:', toolCalls.map(tc => tc.toolName))
       }
 
       // Simple state detection - AI stays in current state unless explicitly transitioning
       let newState = this.currentState
       
       // If AI called searchExercises tool, transition to EXERCISE_SUGGESTION
-      if (result.toolCalls && result.toolCalls.some(tc => tc.toolName === 'searchExercises')) {
+      if (toolCalls.some(tc => tc.toolName === 'searchExercises')) {
         newState = 'EXERCISE_SUGGESTION'
         console.log('🎯 State transition: EXERCISE_SUGGESTION (AI called searchExercises)')
       } else if (this.currentState === 'CONVERSATIONAL_DISCOVERY') {
@@ -640,7 +635,8 @@ Respond naturally as a compassionate therapeutic guide.`
 
       return { content: text, newState }
     } catch (error) {
-      console.error('AI Service call failed:', error)
+      // AI SDK errors carry the whole prompt, so log a summary only
+      console.error('AI Service call failed:', errorSummary(error))
       // Fallback to basic response if API fails
       return {
         content: "I'm here to listen and support you. What would be most helpful to talk about right now?",
@@ -701,7 +697,7 @@ Respond naturally as a compassionate therapeutic guide.`
     // Extract keywords from user message for better search
     const keywords = this.extractKeywords(userMessage, challengeType)
 
-    console.log('🔍 Searching exercises with keywords:', keywords)
+    console.log('🔍 Searching exercises:', { keywordCount: keywords.length })
 
     // Use the exercise search utility
     const exercises = await searchExercises({
