@@ -25,7 +25,9 @@ import {
   detectReflection,
   detectExerciseAcceptance
 } from './exercise-facilitator'
-import { detectCrisis, getCrisisResponse } from './crisis-detector'
+import { getCrisisResponse, SAFETY_FOOTER } from './crisis-detector'
+import { assessCrisisRisk, crisisLogFields } from './crisis-assessment'
+import { errorSummary } from './safe-log'
 
 export interface AIControllerConfig {
   user: UserWithProfile
@@ -77,25 +79,31 @@ export class AIController {
   }
 
   async generateResponse(userMessage: string): Promise<AIResponse> {
+    // The user's earlier messages, for the model-based risk check
+    const earlierUserMessages = this.recentMessages
+      .filter((m) => m.role === 'user')
+      .map((m) => m.content)
+
     // Add user message to context
     this.recentMessages.push({ role: 'user', content: userMessage })
 
     // Step 0: CRISIS DETECTION (HIGHEST PRIORITY)
-    const crisisCheck = detectCrisis(userMessage)
-    
+    // Patterns first, then a model risk check that can only raise severity.
+    // Fails safe when the model check can't run (see crisis-assessment.ts).
+    const crisisCheck = await assessCrisisRisk(userMessage, {
+      recentUserMessages: earlierUserMessages,
+    })
+
     if (crisisCheck.isCrisis) {
-      console.log('🚨 CRISIS DETECTED:', {
-        severity: crisisCheck.severity,
-        triggers: crisisCheck.triggers,
-        action: crisisCheck.recommendedAction
-      })
-      
+      // Never log crisisCheck.triggers or the message: they are the user's words
+      console.log('🚨 CRISIS DETECTED:', crisisLogFields(crisisCheck))
+
       // Update conversation state to CRISIS_MODE
       await prisma.conversation.update({
         where: { id: this.conversationId },
         data: { state: 'CRISIS_MODE' }
       })
-      
+
       // Return crisis response immediately - bypass all other processing
       return {
         content: getCrisisResponse(crisisCheck.severity),
@@ -103,19 +111,13 @@ export class AIController {
         crisisDetected: true,
         crisisSeverity: crisisCheck.severity,
         metadata: {
-          crisisIndicators: crisisCheck.triggers,
-          stateTransitionReason: 'Crisis language detected - immediate safety response'
+          stateTransitionReason: 'Crisis risk detected - immediate safety response'
         }
       }
     }
-    
-    // Log safety check for medium/low severity
-    if (crisisCheck.severity === 'medium' || crisisCheck.severity === 'low') {
-      console.log('⚠️ Safety check triggered:', {
-        severity: crisisCheck.severity,
-        triggers: crisisCheck.triggers,
-        action: crisisCheck.recommendedAction
-      })
+
+    if (crisisCheck.severity !== 'none' || crisisCheck.degraded) {
+      console.log('⚠️ Safety check:', crisisLogFields(crisisCheck))
     }
 
     // Passive ideation gets a fixed safety check-in (asks directly about
@@ -128,12 +130,23 @@ export class AIController {
         crisisDetected: false,
         crisisSeverity: 'medium',
         metadata: {
-          crisisIndicators: crisisCheck.triggers,
-          stateTransitionReason: 'Passive ideation detected - safety check-in'
+          stateTransitionReason: 'Possible passive ideation - safety check-in'
         }
       }
     }
 
+    const response = await this.generateNonCrisisResponse(userMessage)
+
+    // The model risk check couldn't run, so make sure this reply still
+    // carries a route to help
+    if (crisisCheck.degraded) {
+      response.content = `${response.content}${SAFETY_FOOTER}`
+    }
+
+    return { ...response, crisisSeverity: crisisCheck.severity }
+  }
+
+  private async generateNonCrisisResponse(userMessage: string): Promise<AIResponse> {
     // Step 1: Reset decline flag if enough time has passed
     await maybeResetDeclineFlag(this.conversationId)
 
@@ -172,7 +185,7 @@ export class AIController {
           // Generate response with exercise context
           return await this.generateExerciseResponse(userMessage, exerciseContext)
         } catch (error) {
-          console.error('Failed to start exercise:', error)
+          console.error('Failed to start exercise:', errorSummary(error))
           // Fall through to normal response generation
         }
       }
@@ -533,7 +546,8 @@ Respond naturally as a compassionate therapeutic guide.`
           limit: z.number().default(3).describe('Number of exercises to return (default 3, max 5)')
         }),
         execute: async ({ keywords, topic, framework, limit }) => {
-          console.log('🔧 AI attempting to call searchExercises tool:', { keywords, topic, framework, limit })
+          // Keywords and topic come from the user's words, so log counts only
+          console.log('🔧 AI attempting to call searchExercises tool:', { keywordCount: keywords.length, hasTopic: Boolean(topic), framework, limit })
           
           // GATE VALIDATION: Check if all conditions are met before allowing search
           const gateStatus = await validateGate(this.conversationId)
@@ -620,7 +634,8 @@ Respond naturally as a compassionate therapeutic guide.`
 
       return { content: text, newState }
     } catch (error) {
-      console.error('AI Service call failed:', error)
+      // AI SDK errors carry the whole prompt, so log a summary only
+      console.error('AI Service call failed:', errorSummary(error))
       // Fallback to basic response if API fails
       return {
         content: "I'm here to listen and support you. What would be most helpful to talk about right now?",
@@ -712,7 +727,7 @@ Respond naturally as a compassionate therapeutic guide.`
     // Extract keywords from user message for better search
     const keywords = this.extractKeywords(userMessage, challengeType)
 
-    console.log('🔍 Searching exercises with keywords:', keywords)
+    console.log('🔍 Searching exercises:', { keywordCount: keywords.length })
 
     // Use the exercise search utility
     const exercises = await searchExercises({

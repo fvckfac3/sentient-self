@@ -4,6 +4,7 @@ import { authOptions } from '@/lib/auth'
 import { prisma } from '@/lib/prisma'
 import { AIController } from '@/lib/ai-controller'
 import { ConversationState } from '@/types'
+import { errorSummary } from '@/lib/safe-log'
 
 import { rateLimit, rateLimitResponse, LIMITS } from '@/lib/rate-limit'
 export const dynamic = 'force-dynamic'
@@ -148,7 +149,8 @@ export async function POST(request: NextRequest) {
     })
 
   } catch (error) {
-    console.error('Chat API error:', error)
+    // Errors can carry the user's message (AI prompts, database values)
+    console.error('Chat API error:', errorSummary(error))
     return NextResponse.json(
       { error: 'Internal server error' },
       { status: 500 }
